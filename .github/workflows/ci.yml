@@ -46,6 +46,8 @@ jobs:
         run: bash scripts/test-public-topology-scan-archive-canary.sh
       - name: Release env secret canary (lightweight)
         run: bash scripts/test-validate-release-env-canary.sh
+      - name: Check emote release evidence binding
+        run: python3 scripts/test-emote-release.py
       - name: Product boundary strict
         run: make product-boundary-strict
 
