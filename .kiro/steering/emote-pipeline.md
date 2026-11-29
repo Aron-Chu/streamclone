@@ -38,9 +38,20 @@ Emotes are local-first: provider sync, asset rendering, Redis dictionaries, chat
 - Object-store migration is provider-neutral. Enable
   `EMOTE_OBJECT_SECONDARY_ENABLED` with a direct S3-compatible endpoint,
   dual-write while copying/verifying existing objects, then set
-  `EMOTE_OBJECT_SECONDARY_PRIMARY=true` for cutover. Read-through fallback
-  promotes misses into the primary store. Deletes always target both stores so
-  removed assets cannot reappear through fallback.
+  `EMOTE_OBJECT_SECONDARY_PRIMARY=true` for cutover. A missing key can be
+  served from the fallback. A primary delete marker ends the lookup. Reads
+  never write to either store. The migration copies and verifies historical
+  objects. Primary access or transport errors propagate to the caller.
+  Mirrored mutations to the same object are ordered across service instances using
+  PostgreSQL transaction advisory locks. A delete removes the replica first.
+  On a replication error, retry and reconcile both stores before changing primary.
+  The release process can fence all mirrored mutations with the exclusive two-key
+  advisory lock on `(hashtext('streamclone.emote.migration'), 0)`.
+- The mutable image route revalidates cached responses with ETags. Only an
+  absent object can trigger a provider redirect or render request. A delete
+  marker returns 404, and a storage error returns 503. Both are non-cacheable.
+  Previously cached immutable responses can remain fresh for their original
+  24-hour lifetime.
 - Secondary buckets stay private. Keep access keys environment-driven and do
   not point either object-store client back through the public emote API/CDN;
   that would create a recursive proxy path.

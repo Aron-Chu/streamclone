@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,6 +33,7 @@ const maxUploadBytes = 5 << 20
 
 type Handler struct {
 	st              *store.Store
+	getAssetEmote   func(context.Context, string) (*store.Emote, error)
 	obj             objstore.Store
 	d               *dict.Dict
 	seed            *seeder.Seeder
@@ -60,7 +62,7 @@ func New(st *store.Store, obj objstore.Store, d *dict.Dict, seed *seeder.Seeder,
 }
 
 func NewWithRenderQueue(st *store.Store, obj objstore.Store, d *dict.Dict, seed *seeder.Seeder, rq *render.Queue, log *slog.Logger, token string) *Handler {
-	return &Handler{st: st, obj: obj, d: d, seed: seed, render: rq, log: log, token: token, seeding: make(map[string]struct{}), loadedProviders: make(map[string]map[seeder.Provider]struct{})}
+	return &Handler{st: st, getAssetEmote: st.GetEmote, obj: obj, d: d, seed: seed, render: rq, log: log, token: token, seeding: make(map[string]struct{}), loadedProviders: make(map[string]map[seeder.Provider]struct{})}
 }
 
 func (h *Handler) Routes(r chi.Router) {
@@ -110,32 +112,57 @@ func (h *Handler) serveEmoteAsset(w http.ResponseWriter, r *http.Request) {
 	rc, info, err := h.obj.Open(r.Context(), id, scale)
 	if err == nil {
 		defer rc.Close()
-		emote, emoteErr := h.st.GetEmote(r.Context(), id)
+		etag := strings.Trim(info.ETag, `"`)
+		notModified := etagMatches(r.Header.Get("If-None-Match"), etag)
+		var body *bufio.Reader
+		if !notModified {
+			// S3 starts the conditional GET on first Read. Reject a changed
+			// or deleted body before committing a successful HTTP response.
+			body = bufio.NewReader(rc)
+			if _, err := body.Peek(1); err != nil && !(err == io.EOF && info.Size <= 0) {
+				unavailableAsset(w)
+				return
+			}
+		}
+		emote, emoteErr := h.getAssetEmote(r.Context(), id)
 		provider := "custom"
 		if emoteErr == nil && emote.Provider != "" {
 			provider = emote.Provider
 		}
 		metrics.EmoteImageServed.WithLabelValues(provider, scale, "local").Inc()
 		w.Header().Set("Content-Type", info.ContentType)
-		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+		w.Header().Set("Cache-Control", "public, no-cache")
 		if info.Size > 0 {
 			w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
 		}
-		if etag := strings.Trim(info.ETag, `"`); etag != "" {
+		if etag != "" {
 			w.Header().Set("ETag", `"`+etag+`"`)
-			if etagMatches(r.Header.Get("If-None-Match"), etag) {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
 		}
 		if !info.LastModified.IsZero() {
 			w.Header().Set("Last-Modified", info.LastModified.UTC().Format(http.TimeFormat))
 		}
-		_, _ = io.Copy(w, rc)
+		if notModified {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		n, err := io.Copy(w, body)
+		if err != nil || (info.Size >= 0 && n != info.Size) {
+			// Success headers may already be on the wire. Abort the stream so a
+			// client cannot mistake incomplete bytes for a complete response.
+			panic(http.ErrAbortHandler)
+		}
 		return
 	}
-
-	emote, emoteErr := h.st.GetEmote(r.Context(), id)
+	if objstore.IsKeyDeleted(err) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
+	if !objstore.IsKeyMissing(err) {
+		unavailableAsset(w)
+		return
+	}
+	emote, emoteErr := h.getAssetEmote(r.Context(), id)
 	if emoteErr != nil {
 		metrics.EmoteImageServed.WithLabelValues("unknown", scale, "missing").Inc()
 		http.NotFound(w, r)
@@ -158,13 +185,18 @@ func (h *Handler) serveEmoteAsset(w http.ResponseWriter, r *http.Request) {
 				Scale:           scale,
 			})
 		}
-		w.Header().Set("Cache-Control", "public, max-age=300")
+		w.Header().Set("Cache-Control", "public, no-cache")
 		http.Redirect(w, r, cdnURL, http.StatusFound)
 		return
 	}
 
 	metrics.EmoteImageServed.WithLabelValues(emote.Provider, scale, "missing").Inc()
 	http.NotFound(w, r)
+}
+
+func unavailableAsset(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, "Emote storage temporarily unavailable", http.StatusServiceUnavailable)
 }
 
 func (h *Handler) bearerAuth(next http.Handler) http.Handler {
