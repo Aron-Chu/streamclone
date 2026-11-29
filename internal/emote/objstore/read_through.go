@@ -1,35 +1,35 @@
 package objstore
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"streamclone/internal/metrics"
 )
 
-const (
-	maxReadThroughPromotionBytes = 5 << 20
-	maxConcurrentPromotions      = 4
-	promotionTimeout             = 30 * time.Second
-)
-
 type ReadThroughOptions struct {
+	// MutationDB coordinates mirrored writes across service processes. Without a
+	// database the router serializes writes only within its own instance.
+	MutationDB       *pgxpool.Pool
 	PrimarySecondary bool
 	DualWrite        bool
 	ReadThrough      bool
 }
 
+// Fallback reads never write storage. Only explicit mutations and the migration
+// copy may change objects, even if an old stream finishes after a correction.
 type ReadThroughStore struct {
-	local      Store
-	secondary  Store
-	primary    Store
-	fallback   Store
-	opts       ReadThroughOptions
-	promotions chan struct{}
+	localMutation chan struct{}
+	local         Store
+	secondary     Store
+	primary       Store
+	fallback      Store
+	opts          ReadThroughOptions
 }
 
 func NewReadThroughStore(local, secondary Store, opts ReadThroughOptions) (*ReadThroughStore, error) {
@@ -37,11 +37,11 @@ func NewReadThroughStore(local, secondary Store, opts ReadThroughOptions) (*Read
 		return nil, errors.New("emote object store: local store is required")
 	}
 	store := &ReadThroughStore{
-		local:      local,
-		secondary:  secondary,
-		primary:    local,
-		opts:       opts,
-		promotions: make(chan struct{}, maxConcurrentPromotions),
+		localMutation: make(chan struct{}, 1),
+		local:         local,
+		secondary:     secondary,
+		primary:       local,
+		opts:          opts,
 	}
 	if opts.PrimarySecondary {
 		if secondary == nil {
@@ -69,7 +69,7 @@ func (s *ReadThroughStore) replicaStore() Store {
 
 func (s *ReadThroughStore) Get(ctx context.Context, id, scale string) ([]byte, string, error) {
 	data, contentType, err := s.primary.Get(ctx, id, scale)
-	if err == nil || s.fallback == nil {
+	if s.fallback == nil || !errors.Is(err, errKeyMissing) {
 		return data, contentType, err
 	}
 	data, contentType, fallbackErr := s.fallback.Get(ctx, id, scale)
@@ -78,19 +78,12 @@ func (s *ReadThroughStore) Get(ctx context.Context, id, scale string) ([]byte, s
 		return nil, "", fmt.Errorf("emote object read primary: %v; fallback: %w", err, fallbackErr)
 	}
 	metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("render_fallback", "success").Inc()
-	if s.opts.ReadThrough {
-		if putErr := s.primary.Put(ctx, id, scale, data); putErr != nil {
-			metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("render_promotion", "error").Inc()
-		} else {
-			metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("render_promotion", "success").Inc()
-		}
-	}
 	return data, contentType, nil
 }
 
 func (s *ReadThroughStore) Open(ctx context.Context, id, scale string) (io.ReadCloser, ObjectInfo, error) {
 	rc, info, err := s.primary.Open(ctx, id, scale)
-	if err == nil || s.fallback == nil {
+	if s.fallback == nil || !errors.Is(err, errKeyMissing) {
 		return rc, info, err
 	}
 	rc, info, fallbackErr := s.fallback.Open(ctx, id, scale)
@@ -99,75 +92,12 @@ func (s *ReadThroughStore) Open(ctx context.Context, id, scale string) (io.ReadC
 		return nil, ObjectInfo{}, fmt.Errorf("emote object open primary: %v; fallback: %w", err, fallbackErr)
 	}
 	metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("render_stream_fallback", "success").Inc()
-	if !s.opts.ReadThrough {
-		return rc, info, nil
-	}
-	return &promotionReadCloser{
-		ReadCloser: rc,
-		eligible:   info.Size <= 0 || info.Size <= maxReadThroughPromotionBytes,
-		promote: func(data []byte) {
-			s.promoteRender(ctx, id, scale, data)
-		},
-	}, info, nil
-}
-
-type promotionReadCloser struct {
-	io.ReadCloser
-	buffer   bytes.Buffer
-	eligible bool
-	finished bool
-	promote  func([]byte)
-}
-
-func (r *promotionReadCloser) Read(p []byte) (int, error) {
-	n, err := r.ReadCloser.Read(p)
-	if r.eligible && n > 0 {
-		if r.buffer.Len()+n > maxReadThroughPromotionBytes {
-			r.eligible = false
-			r.buffer.Reset()
-		} else {
-			_, _ = r.buffer.Write(p[:n])
-		}
-	}
-	if err == io.EOF && !r.finished {
-		r.finished = true
-		if r.eligible && r.promote != nil {
-			r.promote(append([]byte(nil), r.buffer.Bytes()...))
-		}
-		r.buffer.Reset()
-	}
-	return n, err
-}
-
-func (r *promotionReadCloser) Close() error {
-	r.finished = true
-	r.eligible = false
-	r.buffer.Reset()
-	return r.ReadCloser.Close()
-}
-
-func (s *ReadThroughStore) promoteRender(ctx context.Context, id, scale string, data []byte) {
-	select {
-	case s.promotions <- struct{}{}:
-	default:
-		metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("render_promotion", "skipped").Inc()
-		return
-	}
-	go func() {
-		defer func() { <-s.promotions }()
-		promotionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), promotionTimeout)
-		defer cancel()
-		if err := s.primary.Put(promotionCtx, id, scale, data); err != nil {
-			metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("render_promotion", "error").Inc()
-		} else {
-			metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("render_promotion", "success").Inc()
-		}
-	}()
+	return rc, info, nil
 }
 
 func (s *ReadThroughStore) Stat(ctx context.Context, id, scale string) (ObjectInfo, error) {
 	info, err := s.primary.Stat(ctx, id, scale)
-	if err == nil || s.fallback == nil {
+	if s.fallback == nil || !errors.Is(err, errKeyMissing) {
 		return info, err
 	}
 	info, fallbackErr := s.fallback.Stat(ctx, id, scale)
@@ -178,100 +108,101 @@ func (s *ReadThroughStore) Stat(ctx context.Context, id, scale string) (ObjectIn
 }
 
 func (s *ReadThroughStore) Exists(ctx context.Context, id, scale string) (bool, error) {
-	exists, err := s.primary.Exists(ctx, id, scale)
-	if err == nil && exists {
-		return true, nil
-	}
 	if s.fallback == nil {
-		return exists, err
+		return s.primary.Exists(ctx, id, scale)
 	}
-	fallbackExists, fallbackErr := s.fallback.Exists(ctx, id, scale)
-	if fallbackErr == nil {
-		return fallbackExists, nil
+	// Stat retains the difference between an uncopied object and a delete marker.
+	_, err := s.Stat(ctx, id, scale)
+	return objectExists(err)
+}
+
+// A and B must reach both stores in the same order before either is promoted.
+// A failed mirror is returned to the caller and must be reconciled before rollback.
+func (s *ReadThroughStore) withMutation(ctx context.Context, key string, apply func() error) error {
+	if s.opts.MutationDB == nil {
+		select {
+		case s.localMutation <- struct{}{}:
+			defer func() { <-s.localMutation }()
+			return apply()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	if err != nil {
-		return false, fmt.Errorf("emote object exists primary: %v; fallback: %w", err, fallbackErr)
+	return pgx.BeginFunc(ctx, s.opts.MutationDB, func(tx pgx.Tx) error {
+		// A stable namespace also lets a release fence all participating writers.
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext('streamclone.emote.migration'), 0)"); err != nil {
+			return fmt.Errorf("lock emote migration: %w", err)
+		}
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 1886743667))", key); err != nil {
+			return fmt.Errorf("lock emote object: %w", err)
+		}
+		return apply()
+	})
+}
+
+func (s *ReadThroughStore) putBoth(ctx context.Context, key, operation string, put func(Store) error) error {
+	replica := s.replicaStore()
+	if !s.opts.DualWrite || replica == nil {
+		return put(s.primary)
 	}
-	return false, fmt.Errorf("emote object fallback exists: %w", fallbackErr)
+	return s.withMutation(ctx, key, func() error {
+		if err := put(s.primary); err != nil {
+			return err
+		}
+		if err := put(replica); err != nil {
+			metrics.EmoteObjectStoreMigrationOperations.WithLabelValues(operation, "error").Inc()
+			return fmt.Errorf("emote object replica write: %w", err)
+		}
+		metrics.EmoteObjectStoreMigrationOperations.WithLabelValues(operation, "success").Inc()
+		return nil
+	})
 }
 
 func (s *ReadThroughStore) Put(ctx context.Context, id, scale string, data []byte) error {
-	if err := s.primary.Put(ctx, id, scale, data); err != nil {
-		return err
-	}
-	if replica := s.replicaStore(); s.opts.DualWrite && replica != nil {
-		if err := replica.Put(ctx, id, scale, data); err != nil {
-			metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("render_dual_write", "error").Inc()
-			return fmt.Errorf("emote object dual-write render: %w", err)
-		}
-		metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("render_dual_write", "success").Inc()
-	}
-	return nil
+	return s.putBoth(ctx, id+"/"+scale+".webp", "render_dual_write", func(store Store) error {
+		return store.Put(ctx, id, scale, data)
+	})
 }
 
 func (s *ReadThroughStore) PutSrc(ctx context.Context, id string, data []byte, contentType string) error {
-	if err := s.primary.PutSrc(ctx, id, data, contentType); err != nil {
-		return err
-	}
-	if replica := s.replicaStore(); s.opts.DualWrite && replica != nil {
-		if err := replica.PutSrc(ctx, id, data, contentType); err != nil {
-			metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("source_dual_write", "error").Inc()
-			return fmt.Errorf("emote object dual-write source: %w", err)
-		}
-		metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("source_dual_write", "success").Inc()
-	}
-	return nil
+	return s.putBoth(ctx, id+"/src", "source_dual_write", func(store Store) error {
+		return store.PutSrc(ctx, id, data, contentType)
+	})
 }
 
 func (s *ReadThroughStore) GetSrc(ctx context.Context, id string) ([]byte, error) {
-	data, _, err := getSourceWithContentType(ctx, s.primary, id)
-	if err == nil || s.fallback == nil {
+	data, err := s.primary.GetSrc(ctx, id)
+	if s.fallback == nil || !errors.Is(err, errKeyMissing) {
 		return data, err
 	}
-	data, contentType, fallbackErr := getSourceWithContentType(ctx, s.fallback, id)
+	data, fallbackErr := s.fallback.GetSrc(ctx, id)
 	if fallbackErr != nil {
 		metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("source_fallback", "error").Inc()
 		return nil, fmt.Errorf("emote source read primary: %v; fallback: %w", err, fallbackErr)
 	}
 	metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("source_fallback", "success").Inc()
-	if s.opts.ReadThrough {
-		if putErr := s.primary.PutSrc(ctx, id, data, contentType); putErr != nil {
-			metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("source_promotion", "error").Inc()
-		} else {
-			metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("source_promotion", "success").Inc()
-		}
-	}
 	return data, nil
 }
 
-type sourceGetterWithContentType interface {
-	GetSrcWithContentType(context.Context, string) ([]byte, string, error)
-}
-
-func getSourceWithContentType(ctx context.Context, store Store, id string) ([]byte, string, error) {
-	if metadataStore, ok := store.(sourceGetterWithContentType); ok {
-		return metadataStore.GetSrcWithContentType(ctx, id)
-	}
-	data, err := store.GetSrc(ctx, id)
-	return data, "application/octet-stream", err
-}
-
 func (s *ReadThroughStore) Delete(ctx context.Context, id, scale string) error {
-	primaryErr := s.primary.Delete(ctx, id, scale)
-	var replicaErr error
-	if replica := s.replicaStore(); replica != nil {
-		replicaErr = replica.Delete(ctx, id, scale)
+	replica := s.replicaStore()
+	if replica == nil {
+		return s.primary.Delete(ctx, id, scale)
 	}
-	if primaryErr != nil && replicaErr != nil {
-		return fmt.Errorf("emote object delete primary: %v; replica: %w", primaryErr, replicaErr)
-	}
-	if primaryErr != nil {
-		return fmt.Errorf("emote object primary delete: %w", primaryErr)
-	}
-	if replicaErr != nil {
-		return fmt.Errorf("emote object replica delete: %w", replicaErr)
-	}
-	return nil
+	// Removing the fallback first prevents a plain miss on an unversioned
+	// primary from exposing a stale replica if the replica delete fails.
+	return s.withMutation(ctx, id+"/"+scale+".webp", func() error {
+		if err := replica.Delete(ctx, id, scale); err != nil {
+			metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("render_dual_delete", "error").Inc()
+			return fmt.Errorf("emote object replica delete: %w", err)
+		}
+		if err := s.primary.Delete(ctx, id, scale); err != nil {
+			metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("render_dual_delete", "error").Inc()
+			return fmt.Errorf("emote object primary delete: %w", err)
+		}
+		metrics.EmoteObjectStoreMigrationOperations.WithLabelValues("render_dual_delete", "success").Inc()
+		return nil
+	})
 }
 
 func (s *ReadThroughStore) EnsureBucket(ctx context.Context, publicRead bool) error {

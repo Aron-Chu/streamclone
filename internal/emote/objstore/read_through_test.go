@@ -6,21 +6,21 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/minio/minio-go/v7"
 )
 
 type fakeObjectStore struct {
-	render               []byte
-	source               []byte
-	readErr              error
-	putErr               error
-	deleteErr            error
-	puts                 int
-	sourcePuts           int
-	sourcePutContentType string
-	deletes              int
-	ensureCalls          int
-	putDone              chan struct{}
+	render      []byte
+	source      []byte
+	readErr     error
+	deleteErr   error
+	puts        int
+	sourcePuts  int
+	deletes     int
+	ensureCalls int
 }
 
 func (f *fakeObjectStore) Get(context.Context, string, string) ([]byte, string, error) {
@@ -54,57 +54,15 @@ func (f *fakeObjectStore) Exists(context.Context, string, string) (bool, error) 
 }
 func (f *fakeObjectStore) Put(_ context.Context, _ string, _ string, data []byte) error {
 	f.puts++
-	if f.putErr != nil {
-		if f.putDone != nil {
-			select {
-			case f.putDone <- struct{}{}:
-			default:
-			}
-		}
-		return f.putErr
-	}
 	f.render = append([]byte(nil), data...)
-	if f.putDone != nil {
-		select {
-		case f.putDone <- struct{}{}:
-		default:
-		}
-	}
 	return nil
 }
-func (f *fakeObjectStore) PutSrc(_ context.Context, _ string, data []byte, contentType string) error {
+func (f *fakeObjectStore) PutSrc(_ context.Context, _ string, data []byte, _ string) error {
 	f.sourcePuts++
-	f.sourcePutContentType = contentType
-	if f.putErr != nil {
-		return f.putErr
-	}
 	f.source = append([]byte(nil), data...)
 	return nil
 }
 
-func TestReadThroughStorePromotionFailureStillServesFallback(t *testing.T) {
-	local := &fakeObjectStore{render: []byte("render")}
-	secondary := &fakeObjectStore{
-		readErr: errors.New("missing"),
-		putErr:  errors.New("write unavailable"),
-	}
-	store, err := NewReadThroughStore(local, secondary, ReadThroughOptions{
-		PrimarySecondary: true,
-		ReadThrough:      true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rc, _, err := store.Open(context.Background(), "emote", "1x")
-	if err != nil {
-		t.Fatalf("fallback should remain available when promotion fails: %v", err)
-	}
-	defer rc.Close()
-	data, err := io.ReadAll(rc)
-	if err != nil || string(data) != "render" {
-		t.Fatalf("fallback data = %q, err %v", data, err)
-	}
-}
 func (f *fakeObjectStore) GetSrc(context.Context, string) ([]byte, error) {
 	if f.readErr != nil {
 		return nil, f.readErr
@@ -112,12 +70,11 @@ func (f *fakeObjectStore) GetSrc(context.Context, string) ([]byte, error) {
 	return append([]byte(nil), f.source...), nil
 }
 
-func (f *fakeObjectStore) GetSrcWithContentType(ctx context.Context, id string) ([]byte, string, error) {
-	data, err := f.GetSrc(ctx, id)
-	return data, "image/gif", err
-}
 func (f *fakeObjectStore) Delete(context.Context, string, string) error {
 	f.deletes++
+	if f.deleteErr == nil {
+		f.render = nil
+	}
 	return f.deleteErr
 }
 
@@ -140,9 +97,9 @@ func (f *fakeObjectStore) EnsureBucket(context.Context, bool) error {
 	return nil
 }
 
-func TestReadThroughStoreFallbackPromotesAndDualWrites(t *testing.T) {
+func TestReadThroughStoreFallbackReadsAndDualWrites(t *testing.T) {
 	local := &fakeObjectStore{source: []byte("source"), render: []byte("render")}
-	secondary := &fakeObjectStore{readErr: errors.New("missing")}
+	secondary := &fakeObjectStore{readErr: errKeyMissing}
 	store, err := NewReadThroughStore(local, secondary, ReadThroughOptions{
 		PrimarySecondary: true,
 		DualWrite:        true,
@@ -156,11 +113,12 @@ func TestReadThroughStoreFallbackPromotesAndDualWrites(t *testing.T) {
 	if err != nil || string(data) != "source" {
 		t.Fatalf("fallback source = %q, err %v", data, err)
 	}
-	if secondary.sourcePuts != 1 || string(secondary.source) != "source" {
-		t.Fatalf("source promotion = puts %d data %q", secondary.sourcePuts, secondary.source)
+	body, mediaType, err := store.Get(context.Background(), "emote", "1x")
+	if err != nil || string(body) != "render" || mediaType != "image/webp" {
+		t.Fatalf("fallback render = %q, %q, %v", body, mediaType, err)
 	}
-	if secondary.sourcePutContentType != "image/gif" {
-		t.Fatalf("source promotion content type = %q, want image/gif", secondary.sourcePutContentType)
+	if secondary.sourcePuts != 0 || secondary.puts != 0 {
+		t.Fatalf("fallback reads wrote source %d times and render %d times", secondary.sourcePuts, secondary.puts)
 	}
 	secondary.readErr = nil
 
@@ -178,41 +136,75 @@ func TestReadThroughStoreFallbackPromotesAndDualWrites(t *testing.T) {
 	}
 }
 
-func TestReadThroughStoreStreamFallbackPromotesWithoutLosingMetadata(t *testing.T) {
-	local := &fakeObjectStore{render: []byte("render")}
-	secondary := &fakeObjectStore{
-		readErr: errors.New("missing"),
-		putDone: make(chan struct{}, 1),
+// Both store instances share storage, as independent readers and writers do in a rollout.
+func TestInflightFallbackStreamPreservesMutation(t *testing.T) {
+	for _, mutation := range []string{"delete", "overwrite"} {
+		t.Run(mutation, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				replica := &fakeObjectStore{render: []byte("original")}
+				primary := &fakeObjectStore{readErr: errKeyMissing}
+				options := ReadThroughOptions{PrimarySecondary: true, ReadThrough: true, DualWrite: true}
+				reader, err := NewReadThroughStore(replica, primary, options)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stream, meta, err := reader.Open(ctx, "emote", "1x")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer stream.Close()
+				writer, err := NewReadThroughStore(replica, primary, options)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var want string
+				primary.readErr = nil
+				if mutation == "delete" {
+					err = writer.Delete(ctx, "emote", "1x")
+				} else {
+					want = "corrected"
+					err = writer.Put(ctx, "emote", "1x", []byte(want))
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := io.ReadAll(stream)
+				if err != nil || string(body) != "original" || meta.ContentType != "image/webp" || meta.ETag != "fake-etag" {
+					t.Fatalf("already-open response = %q, %+v, %v", body, meta, err)
+				}
+				synctest.Wait()
+				for _, store := range []*fakeObjectStore{primary, replica} {
+					if string(store.render) != want {
+						t.Fatalf("after stream EOF stored %q, want %q", store.render, want)
+					}
+				}
+			})
+		})
 	}
-	store, err := NewReadThroughStore(local, secondary, ReadThroughOptions{
-		PrimarySecondary: true,
-		ReadThrough:      true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rc, info, err := store.Open(context.Background(), "emote", "1x")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rc.Close()
-	if secondary.puts != 0 {
-		t.Fatal("stream fallback must not read or promote before the caller consumes it")
-	}
-	data, err := io.ReadAll(rc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-secondary.putDone:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for background promotion")
-	}
-	if string(data) != "render" || info.ContentType != "image/webp" || info.ETag != "fake-etag" {
-		t.Fatalf("stream fallback = %q %+v", data, info)
-	}
-	if secondary.puts != 1 || string(secondary.render) != "render" {
-		t.Fatalf("stream promotion = puts %d data %q", secondary.puts, secondary.render)
+}
+
+func TestPrimaryErrorsPropagateWithFallback(t *testing.T) {
+	for _, failure := range []error{context.Canceled, errors.New("transport offline"),
+		minio.ErrorResponse{Code: "AccessDenied", StatusCode: 403},
+		minio.ErrorResponse{Code: "NoSuchBucket", StatusCode: 404}} {
+		primary := &fakeObjectStore{readErr: failure}
+		replica := &fakeObjectStore{render: []byte("older"), source: []byte("older")}
+		store, err := NewReadThroughStore(primary, replica, ReadThroughOptions{ReadThrough: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := t.Context()
+		_, _, getErr := store.Get(ctx, "emote", "1x")
+		_, _, openErr := store.Open(ctx, "emote", "1x")
+		_, statErr := store.Stat(ctx, "emote", "1x")
+		_, existsErr := store.Exists(ctx, "emote", "1x")
+		_, srcErr := store.GetSrc(ctx, "emote")
+		for method, got := range map[string]error{"Get": getErr, "Open": openErr, "Stat": statErr, "Exists": existsErr, "GetSrc": srcErr} {
+			if !errors.Is(got, failure) {
+				t.Errorf("%s returned %v, want %v", method, got, failure)
+			}
+		}
 	}
 }
 

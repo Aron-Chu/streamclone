@@ -75,6 +75,7 @@ func main() {
 		}
 	}
 	obj, err := objstore.NewReadThroughStore(localObj, secondaryObj, objstore.ReadThroughOptions{
+		MutationDB:       pool,
 		PrimarySecondary: cfg.EmoteObjectSecondaryPrimary,
 		DualWrite:        cfg.EmoteObjectDualWrite,
 		ReadThrough:      cfg.EmoteObjectReadThrough,

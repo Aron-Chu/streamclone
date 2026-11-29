@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -14,100 +13,144 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"streamclone/internal/emote/objstore"
+	"streamclone/internal/emote/store"
 )
 
-// serveEmoteAssetOpen exercises the streaming + exact ETag path without MinIO.
-func serveEmoteAssetOpen(
-	w http.ResponseWriter,
-	r *http.Request,
-	open func(context.Context, string, string) (io.ReadCloser, objstore.ObjectInfo, error),
-) {
-	id := strings.TrimSpace(chi.URLParam(r, "id"))
-	scale := strings.TrimSpace(chi.URLParam(r, "scale"))
-	if id == "" || scale == "" {
-		http.NotFound(w, r)
-		return
+func TestServeEmoteAsset(t *testing.T) {
+	const body = "corrected image"
+	for _, tc := range []struct {
+		name         string
+		headStatus   int
+		bodyStatus   int
+		deleteMarker bool
+		ifNoneMatch  string
+		wantStatus   int
+		wantBodyGET  bool
+		wantLookup   bool
+	}{
+		{name: "current asset", headStatus: 200, bodyStatus: 200, wantStatus: 200, wantBodyGET: true, wantLookup: true},
+		{name: "old ETag gets new bytes", headStatus: 200, bodyStatus: 200, ifNoneMatch: `"previous"`, wantStatus: 200, wantBodyGET: true, wantLookup: true},
+		{name: "current ETag avoids body", headStatus: 200, ifNoneMatch: `W/"current"`, wantStatus: 304, wantLookup: true},
+		{name: "true miss redirects to provider", headStatus: 404, wantStatus: 302, wantLookup: true},
+		{name: "primary delete is final", headStatus: 404, deleteMarker: true, ifNoneMatch: `"previous"`, wantStatus: 404},
+		{name: "denied primary fails closed", headStatus: 403, wantStatus: 503},
+		{name: "overwrite after HEAD", headStatus: 200, bodyStatus: 412, wantStatus: 503, wantBodyGET: true},
+		{name: "delete after HEAD", headStatus: 200, bodyStatus: 404, wantStatus: 503, wantBodyGET: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := make(chan string, 8)
+			s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Has("location") {
+					_, _ = io.WriteString(w, "<LocationConstraint>us-east-1</LocationConstraint>")
+					return
+				}
+				calls <- r.Method
+				if r.URL.Path != "/emote-bucket/emotes/id/1x.webp" {
+					t.Errorf("object path = %q", r.URL.Path)
+				}
+				switch r.Method {
+				case http.MethodHead:
+					if tc.deleteMarker {
+						w.Header().Set("x-amz-delete-marker", "true")
+					}
+					if tc.headStatus == 200 {
+						w.Header().Set("Content-Type", "image/webp")
+						w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+						w.Header().Set("ETag", `"current"`)
+						w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
+					}
+					w.WriteHeader(tc.headStatus)
+				case http.MethodGet:
+					if r.Header.Get("If-Match") != `"current"` {
+						t.Errorf("If-Match = %q", r.Header.Get("If-Match"))
+					}
+					if tc.bodyStatus == 200 {
+						w.Header().Set("Content-Type", "image/webp")
+						w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+						w.Header().Set("ETag", `"current"`)
+						w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
+						_, _ = io.WriteString(w, body)
+					} else {
+						http.Error(w, "object changed", tc.bodyStatus)
+					}
+				default:
+					t.Errorf("unexpected method %s", r.Method)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			t.Cleanup(s3.Close)
+			client, err := objstore.New(strings.TrimPrefix(s3.URL, "http://"), "test-id", "test-key", "emote-bucket", "emotes", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := New(nil, client, nil, nil, nil, "")
+			lookedUp := false
+			h.getAssetEmote = func(context.Context, string) (*store.Emote, error) {
+				lookedUp = true
+				return &store.Emote{ID: "id", Provider: "bttv", ProviderEmoteID: "provider-id"}, nil
+			}
+			router := chi.NewRouter()
+			h.Routes(router)
+			req := httptest.NewRequest(http.MethodGet, "/emotes/id/1x.webp", nil)
+			req.Header.Set("If-None-Match", tc.ifNoneMatch)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			close(calls)
+			gotGET := false
+			for method := range calls {
+				gotGET = gotGET || method == http.MethodGet
+			}
+			if rec.Code != tc.wantStatus || gotGET != tc.wantBodyGET || lookedUp != tc.wantLookup {
+				t.Fatalf("status=%d, body GET=%t, metadata lookup=%t", rec.Code, gotGET, lookedUp)
+			}
+			if tc.wantStatus == 200 && (rec.Body.String() != body || rec.Header().Get("ETag") != `"current"`) {
+				t.Fatalf("body=%q ETag=%q", rec.Body.String(), rec.Header().Get("ETag"))
+			}
+			if tc.wantStatus == 304 && (rec.Body.Len() != 0 || rec.Header().Get("ETag") != `"current"`) {
+				t.Fatalf("304 body=%q ETag=%q", rec.Body.String(), rec.Header().Get("ETag"))
+			}
+			if tc.wantStatus == 302 && !strings.Contains(rec.Header().Get("Location"), "provider-id") {
+				t.Fatalf("provider redirect = %q", rec.Header().Get("Location"))
+			}
+			wantCache := "public, no-cache"
+			if tc.wantStatus >= 400 {
+				wantCache = "no-store"
+				if rec.Header().Get("Location") != "" || rec.Header().Get("ETag") != "" {
+					t.Fatal("error response leaked a redirect or stale validator")
+				}
+			}
+			if got := rec.Header().Get("Cache-Control"); got != wantCache {
+				t.Fatalf("cache control = %q", got)
+			}
+		})
 	}
-	rc, info, err := open(r.Context(), id, scale)
+}
+
+type interruptedAssetStore struct{ objstore.Store }
+
+func (interruptedAssetStore) Open(context.Context, string, string) (io.ReadCloser, objstore.ObjectInfo, error) {
+	reader := io.MultiReader(strings.NewReader("partial"), failingAssetReader{})
+	return io.NopCloser(reader), objstore.ObjectInfo{Size: 22, ContentType: "image/webp"}, nil
+}
+
+type failingAssetReader struct{}
+
+func (failingAssetReader) Read([]byte) (int, error) { return 0, errors.New("interrupted stream") }
+
+func TestServeEmoteAssetAbortsIncompleteResponse(t *testing.T) {
+	h := New(nil, interruptedAssetStore{}, nil, nil, nil, "")
+	h.getAssetEmote = func(context.Context, string) (*store.Emote, error) { return &store.Emote{}, nil }
+	router := chi.NewRouter()
+	h.Routes(router)
+	server := httptest.NewServer(router)
+	defer server.Close()
+	resp, err := server.Client().Get(server.URL + "/emotes/id/1x.webp")
 	if err != nil {
-		http.Error(w, "missing", http.StatusNotFound)
-		return
+		return // net/http closed the connection before flushing headers
 	}
-	defer rc.Close()
-	w.Header().Set("Content-Type", info.ContentType)
-	if info.Size > 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
-	}
-	if etag := strings.Trim(info.ETag, `"`); etag != "" {
-		w.Header().Set("ETag", `"`+etag+`"`)
-		if etagMatches(r.Header.Get("If-None-Match"), etag) {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-	}
-	_, _ = io.Copy(w, rc)
-}
-
-func TestServeEmoteAssetOpenStreamsAndHonorsExactETag(t *testing.T) {
-	body := []byte("webp-bytes")
-	open := func(ctx context.Context, id, scale string) (io.ReadCloser, objstore.ObjectInfo, error) {
-		return io.NopCloser(bytes.NewReader(body)), objstore.ObjectInfo{
-			Size:        int64(len(body)),
-			ContentType: "image/webp",
-			ETag:        "deadbeef",
-		}, nil
-	}
-
-	r := chi.NewRouter()
-	r.Get("/emotes/{id}/{scale}", func(w http.ResponseWriter, req *http.Request) {
-		serveEmoteAssetOpen(w, req, open)
-	})
-
-	req := httptest.NewRequest(http.MethodGet, "/emotes/abc/1x", nil)
-	rec := httptest.NewRecorder()
-	r.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d", rec.Code)
-	}
-	if rec.Body.String() != string(body) {
-		t.Fatalf("body=%q", rec.Body.String())
-	}
-	if rec.Header().Get("ETag") != `"deadbeef"` {
-		t.Fatalf("etag=%q", rec.Header().Get("ETag"))
-	}
-
-	req304 := httptest.NewRequest(http.MethodGet, "/emotes/abc/1x", nil)
-	req304.Header.Set("If-None-Match", `"deadbeef"`)
-	rec304 := httptest.NewRecorder()
-	r.ServeHTTP(rec304, req304)
-	if rec304.Code != http.StatusNotModified {
-		t.Fatalf("304 status=%d", rec304.Code)
-	}
-	if rec304.Body.Len() != 0 {
-		t.Fatalf("304 body should be empty")
-	}
-
-	reqMiss := httptest.NewRequest(http.MethodGet, "/emotes/abc/1x", nil)
-	reqMiss.Header.Set("If-None-Match", `"deadbee"`) // substring must NOT 304
-	recMiss := httptest.NewRecorder()
-	r.ServeHTTP(recMiss, reqMiss)
-	if recMiss.Code != http.StatusOK {
-		t.Fatalf("substring etag should not 304: status=%d", recMiss.Code)
-	}
-}
-
-func TestServeEmoteAssetOpenMissingObject(t *testing.T) {
-	open := func(ctx context.Context, id, scale string) (io.ReadCloser, objstore.ObjectInfo, error) {
-		return nil, objstore.ObjectInfo{}, errors.New("NoSuchKey")
-	}
-	r := chi.NewRouter()
-	r.Get("/emotes/{id}/{scale}", func(w http.ResponseWriter, req *http.Request) {
-		serveEmoteAssetOpen(w, req, open)
-	})
-	req := httptest.NewRequest(http.MethodGet, "/emotes/abc/1x", nil)
-	rec := httptest.NewRecorder()
-	r.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("status=%d", rec.Code)
+	defer resp.Body.Close()
+	if _, err := io.ReadAll(resp.Body); err == nil {
+		t.Fatal("client accepted an incomplete response")
 	}
 }

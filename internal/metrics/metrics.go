@@ -126,7 +126,7 @@ var (
 	})
 	EmoteObjectStoreMigrationOperations = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "emote_object_store_migration_operations_total",
-		Help: "Secondary object-store fallback, promotion, and dual-write operations by result.",
+		Help: "Secondary object-store fallback and dual-write operations by result.",
 	}, []string{"operation", "result"})
 	EmoteRosterPreloadRuns = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "emote_roster_preload_runs_total",

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -64,24 +65,16 @@ func (c *Client) srcKey(id string) string {
 }
 
 func (c *Client) Get(ctx context.Context, id, scale string) ([]byte, string, error) {
-	obj, err := c.mc.GetObject(ctx, c.bucket, c.emoteKey(id, scale), minio.GetObjectOptions{})
+	rc, info, err := c.Open(ctx, id, scale)
 	if err != nil {
 		return nil, "", err
 	}
-	defer obj.Close()
-	info, err := obj.Stat()
+	defer rc.Close()
+	data, err := io.ReadAll(rc)
 	if err != nil {
 		return nil, "", err
 	}
-	data, err := io.ReadAll(obj)
-	if err != nil {
-		return nil, "", err
-	}
-	contentType := info.ContentType
-	if contentType == "" {
-		contentType = "image/webp"
-	}
-	return data, contentType, nil
+	return data, info.ContentType, nil
 }
 
 // ObjectInfo is metadata from a Stat without reading the body.
@@ -176,58 +169,72 @@ func manifestObjectKind(key string) string {
 	}
 }
 
+// Only a lookup miss permits fallback. A versioned store's delete marker is
+// authoritative, even if the replica still has the old object.
+var (
+	errKeyMissing = errors.New("emote object key missing")
+	errKeyDeleted = errors.New("emote object has a delete marker")
+)
+
+func objectExists(err error) (bool, error) {
+	if errors.Is(err, errKeyMissing) || errors.Is(err, errKeyDeleted) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // Exists reports whether an emote scale object is present (Stat only).
 func (c *Client) Exists(ctx context.Context, id, scale string) (bool, error) {
 	_, err := c.Stat(ctx, id, scale)
-	if err != nil {
-		errResp := minio.ToErrorResponse(err)
-		if errResp.Code == "NoSuchKey" || errResp.StatusCode == 404 {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
+	return objectExists(err)
 }
 
-// Stat returns object metadata without downloading the body.
 func (c *Client) Stat(ctx context.Context, id, scale string) (ObjectInfo, error) {
-	info, err := c.mc.StatObject(ctx, c.bucket, c.emoteKey(id, scale), minio.StatObjectOptions{})
+	return c.statKey(ctx, c.emoteKey(id, scale), "image/webp")
+}
+
+func (c *Client) statKey(ctx context.Context, key, defaultType string) (ObjectInfo, error) {
+	info, err := c.mc.StatObject(ctx, c.bucket, key, minio.StatObjectOptions{})
 	if err != nil {
+		if info.IsDeleteMarker {
+			return ObjectInfo{}, fmt.Errorf("%w: %w", errKeyDeleted, err)
+		}
+		response := minio.ToErrorResponse(err)
+		if response.Code == minio.NoSuchKey && response.StatusCode == 404 {
+			return ObjectInfo{}, fmt.Errorf("%w: %w", errKeyMissing, err)
+		}
 		return ObjectInfo{}, err
 	}
-	ct := info.ContentType
+	ct := strings.TrimSpace(info.ContentType)
 	if ct == "" {
-		ct = "image/webp"
+		ct = defaultType
 	}
-	return ObjectInfo{
-		Size:         info.Size,
-		ContentType:  ct,
-		ETag:         info.ETag,
-		LastModified: info.LastModified,
-	}, nil
+	return ObjectInfo{Size: info.Size, ContentType: ct, ETag: info.ETag, LastModified: info.LastModified}, nil
 }
 
 // Open returns a streaming reader for an emote asset. Caller must Close.
 func (c *Client) Open(ctx context.Context, id, scale string) (io.ReadCloser, ObjectInfo, error) {
-	obj, err := c.mc.GetObject(ctx, c.bucket, c.emoteKey(id, scale), minio.GetObjectOptions{})
+	return c.openKey(ctx, c.emoteKey(id, scale), "image/webp")
+}
+
+func (c *Client) openKey(ctx context.Context, key, defaultType string) (io.ReadCloser, ObjectInfo, error) {
+	// Object.Stat drops the delete-marker headers on errors. Use StatObject
+	// directly, and pin the subsequent GET to the ETag from that same HEAD.
+	info, err := c.statKey(ctx, key, defaultType)
 	if err != nil {
 		return nil, ObjectInfo{}, err
 	}
-	info, err := obj.Stat()
+	var opts minio.GetObjectOptions
+	if info.ETag != "" {
+		if err := opts.SetMatchETag(info.ETag); err != nil {
+			return nil, ObjectInfo{}, err
+		}
+	}
+	obj, err := c.mc.GetObject(ctx, c.bucket, key, opts)
 	if err != nil {
-		_ = obj.Close()
 		return nil, ObjectInfo{}, err
 	}
-	ct := info.ContentType
-	if ct == "" {
-		ct = "image/webp"
-	}
-	return obj, ObjectInfo{
-		Size:         info.Size,
-		ContentType:  ct,
-		ETag:         info.ETag,
-		LastModified: info.LastModified,
-	}, nil
+	return obj, info, nil
 }
 
 func (c *Client) Put(ctx context.Context, id, scale string, data []byte) error {
@@ -251,27 +258,18 @@ func (c *Client) GetSrc(ctx context.Context, id string) ([]byte, error) {
 	return data, err
 }
 
-// GetSrcWithContentType preserves source-object metadata for read-through
-// promotion without widening the core Store contract used by existing fakes.
+// GetSrcWithContentType returns the original bytes and their stored media type.
 func (c *Client) GetSrcWithContentType(ctx context.Context, id string) ([]byte, string, error) {
-	obj, err := c.mc.GetObject(ctx, c.bucket, c.srcKey(id), minio.GetObjectOptions{})
+	rc, info, err := c.openKey(ctx, c.srcKey(id), "application/octet-stream")
 	if err != nil {
 		return nil, "", err
 	}
-	defer obj.Close()
-	info, err := obj.Stat()
+	defer rc.Close()
+	data, err := io.ReadAll(rc)
 	if err != nil {
 		return nil, "", err
 	}
-	data, err := io.ReadAll(obj)
-	if err != nil {
-		return nil, "", err
-	}
-	contentType := strings.TrimSpace(info.ContentType)
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	return data, contentType, nil
+	return data, info.ContentType, nil
 }
 
 func (c *Client) Delete(ctx context.Context, id, scale string) error {
