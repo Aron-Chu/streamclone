@@ -201,6 +201,16 @@ func (c *Client) statKey(ctx context.Context, key, defaultType string) (ObjectIn
 		}
 		response := minio.ToErrorResponse(err)
 		if response.Code == minio.NoSuchKey && response.StatusCode == 404 {
+			// S3 HEAD errors have no body. The SDK also reports NoSuchKey for
+			// a missing bucket on an object HEAD. Verify the bucket before
+			// using a replica or redirecting the request to a provider.
+			exists, bucketErr := c.mc.BucketExists(ctx, c.bucket)
+			if bucketErr != nil {
+				return ObjectInfo{}, fmt.Errorf("check emote bucket after missing key: %w", bucketErr)
+			}
+			if !exists {
+				return ObjectInfo{}, errors.New("emote object bucket missing")
+			}
 			return ObjectInfo{}, fmt.Errorf("%w: %w", errKeyMissing, err)
 		}
 		return ObjectInfo{}, err

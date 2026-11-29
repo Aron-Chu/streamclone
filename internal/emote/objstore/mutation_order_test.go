@@ -116,6 +116,18 @@ func TestPostgresOrdersMirroredWritesAcrossRouters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	otherConfig, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherConfig.ConnConfig.RuntimeParams["application_name"] = t.Name()
+	otherPool, err := pgxpool.NewWithConfig(ctx, otherConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherPool.Close()
+	defer release() // unblock outstanding writes before closing their pool on failure
+	opts.MutationDB = otherPool
 	other, err := NewReadThroughStore(primary, replica, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -134,6 +146,21 @@ func TestPostgresOrdersMirroredWritesAcrossRouters(t *testing.T) {
 		t.Fatalf("pending mirrored write did not hold both locks: %v, %v, %v", canFence, canMutate, err)
 	}
 	go func() { results <- other.Put(ctx, "cross-instance", "1x", []byte("last")) }()
+	for {
+		var waiting bool
+		err = pool.QueryRow(ctx, `SELECT EXISTS (
+            SELECT 1 FROM pg_stat_activity
+            WHERE application_name = $1 AND wait_event = 'advisory'
+            AND cardinality(pg_blocking_pids(pid)) > 0
+        )`, t.Name()).Scan(&waiting)
+		if err != nil {
+			t.Fatalf("second writer never waited for the first: %v", err)
+		}
+		if waiting {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	release()
 	for range 2 {
 		if err := <-results; err != nil {

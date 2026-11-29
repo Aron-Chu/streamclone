@@ -21,6 +21,7 @@ func TestServeEmoteAsset(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		headStatus   int
+		bucketStatus int
 		bodyStatus   int
 		deleteMarker bool
 		ifNoneMatch  string
@@ -32,6 +33,8 @@ func TestServeEmoteAsset(t *testing.T) {
 		{name: "old ETag gets new bytes", headStatus: 200, bodyStatus: 200, ifNoneMatch: `"previous"`, wantStatus: 200, wantBodyGET: true, wantLookup: true},
 		{name: "current ETag avoids body", headStatus: 200, ifNoneMatch: `W/"current"`, wantStatus: 304, wantLookup: true},
 		{name: "true miss redirects to provider", headStatus: 404, wantStatus: 302, wantLookup: true},
+		{name: "missing bucket fails closed", headStatus: 404, bucketStatus: 404, wantStatus: 503},
+		{name: "inaccessible bucket fails closed", headStatus: 404, bucketStatus: 403, wantStatus: 503},
 		{name: "primary delete is final", headStatus: 404, deleteMarker: true, ifNoneMatch: `"previous"`, wantStatus: 404},
 		{name: "denied primary fails closed", headStatus: 403, wantStatus: 503},
 		{name: "overwrite after HEAD", headStatus: 200, bodyStatus: 412, wantStatus: 503, wantBodyGET: true},
@@ -42,6 +45,12 @@ func TestServeEmoteAsset(t *testing.T) {
 			s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Query().Has("location") {
 					_, _ = io.WriteString(w, "<LocationConstraint>us-east-1</LocationConstraint>")
+					return
+				}
+				if r.Method == http.MethodHead && strings.TrimSuffix(r.URL.Path, "/") == "/emote-bucket" {
+					if tc.bucketStatus != 0 {
+						w.WriteHeader(tc.bucketStatus)
+					}
 					return
 				}
 				calls <- r.Method
