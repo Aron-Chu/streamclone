@@ -30,7 +30,7 @@ type userIDResolver interface {
 
 // channelSeeder is the part of *seeder.Seeder the preloader uses.
 type channelSeeder interface {
-	SeedChannelProvidersWithGlobals(ctx context.Context, login, twitchID string, providers []seeder.Provider, globals *seeder.GlobalCatalog) ([]seeder.ProviderResult, error)
+	PreloadChannelProviders(ctx context.Context, login, twitchID string, providers []seeder.Provider, globals *seeder.GlobalCatalog) ([]seeder.ProviderResult, error)
 }
 
 // RosterPreloader warms emote dictionaries for directory top-N plus always-tracked logins.
@@ -185,7 +185,7 @@ func (p *RosterPreloader) RunOnce(ctx context.Context) (int, error) {
 			}
 			continue
 		}
-		if _, err := p.seed.SeedChannelProvidersWithGlobals(ctx, login, twitchID, providers, globals); err != nil {
+		if _, err := p.seed.PreloadChannelProviders(ctx, login, twitchID, providers, globals); err != nil {
 			if p.log != nil {
 				p.log.Warn("roster preload seed failed", "login", login, "err", err)
 			}

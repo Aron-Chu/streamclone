@@ -322,3 +322,67 @@ func TestEmoteEnsureMovesASubsetSetToTheCanonicalSet(t *testing.T) {
 		t.Fatalf("a 7TV-only ensure switched the active set to %s (%q)", again, againName)
 	}
 }
+
+func TestEmotePreloadPreservesSelectedSet(t *testing.T) {
+	s := newEmoteStack(t)
+	ctx := context.Background()
+	st := store.New(s.pool)
+	if err := st.UpsertChannel(ctx, "1001", "oldlogin", "Creator"); err != nil {
+		t.Fatal(err)
+	}
+	selected, err := st.CreateEmoteSet(ctx, "seventv+ffz favorites", "1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emoteID, err := st.UpsertEmote(ctx, store.Emote{Name: "Curated", MimeType: "image/webp", Status: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := "Wave"
+	if err := st.AddEmoteToSet(ctx, selected, emoteID, &alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetActiveEmoteSet(ctx, "1001", selected); err != nil {
+		t.Fatal(err)
+	}
+	p := preload.NewRosterPreloader(s.up.URL+"/meta", 2, nil, s.seed, s.twitch, nil)
+	for i := 0; i < 2; i++ {
+		if _, err := p.RunOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		id, name := s.activeSet(t, "chana")
+		if id != selected {
+			t.Fatalf("cycle %d replaced selected set with %s", i+1, name)
+		}
+		d := s.dictionary(t, "chana")
+		if d["Wave"].ID != emoteID || d["Wave"].Provider != "custom" || d["SevenA"].ID != "" {
+			t.Fatalf("cycle %d changed curated membership or alias: %v", i+1, d)
+		}
+		requireProviders(t, "cold entrant", s.dictionary(t, "chanb"), map[string]string{
+			"SevenB": "seventv", "FfzB": "ffz", "BttvB": "bttv", "ChanbHype": "twitch",
+		})
+	}
+
+	// An intentionally selected provider subset also survives the next cycle.
+	twitchEmote := s.dictionary(t, "chanb")["ChanbHype"]
+	subset, err := st.CreateEmoteSet(ctx, "chanb provider emotes (twitch)", "1002")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddEmoteToSet(ctx, subset, twitchEmote.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetActiveEmoteSet(ctx, "1002", subset); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if id, _ := s.activeSet(t, "chanb"); id != subset {
+		t.Fatal("preload replaced the selected single-provider set")
+	}
+	d := s.dictionary(t, "chanb")
+	if d["ChanbHype"].ID != twitchEmote.ID || d["BttvB"].ID != "" || d["SevenB"].ID != "" || d["FfzB"].ID != "" {
+		t.Fatalf("preload changed selected single-provider channel emotes: %v", d)
+	}
+}

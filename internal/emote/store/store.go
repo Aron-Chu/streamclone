@@ -354,6 +354,20 @@ func (s *Store) UpsertChannel(ctx context.Context, twitchID, login, displayName 
 	return err
 }
 
+// SetPreloadDefault keeps the active set and display name on a roster revisit.
+// PostgreSQL serializes this decision with a concurrent selection on the row.
+func (s *Store) SetPreloadDefault(ctx context.Context, twitchID, login, setID string) (bool, error) {
+	var active bool
+	err := s.db.QueryRow(ctx, `
+		INSERT INTO channels (twitch_id, login, display_name, active_emote_set_id)
+		VALUES ($1, $2, $2, $3::uuid)
+		ON CONFLICT (twitch_id) DO UPDATE SET login=EXCLUDED.login,
+			active_emote_set_id=COALESCE(channels.active_emote_set_id, EXCLUDED.active_emote_set_id),
+			updated_at=now()
+		RETURNING active_emote_set_id=$3::uuid`, twitchID, login, setID).Scan(&active)
+	return active, err
+}
+
 func (s *Store) SetActiveEmoteSet(ctx context.Context, twitchID, setID string) error {
 	_, err := s.db.Exec(ctx, `
 		UPDATE channels SET active_emote_set_id=$1::uuid, updated_at=now() WHERE twitch_id=$2`,

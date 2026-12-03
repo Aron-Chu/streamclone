@@ -239,6 +239,27 @@ func (s *Seeder) SeedChannelProvidersWithGlobals(ctx context.Context, login, twi
 		return nil, err
 	}
 
+	return s.seedProviderSet(ctx, login, twitchID, setID, seedProviders, globals)
+}
+
+// PreloadChannelProviders refreshes an automatic set. A pre-existing selection
+// belongs to the channel; rebuild its dictionary without changing membership.
+func (s *Seeder) PreloadChannelProviders(ctx context.Context, login, twitchID string, providers []Provider, globals *GlobalCatalog) ([]ProviderResult, error) {
+	setID, err := s.st.UpsertEmoteSetByOwnerName(ctx, CanonicalSetName(login), twitchID)
+	if err != nil {
+		return nil, err
+	}
+	active, err := s.st.SetPreloadDefault(ctx, twitchID, login, setID)
+	if err != nil {
+		return nil, err
+	}
+	if !active {
+		return nil, s.rebuildChannelDictionary(ctx, login)
+	}
+	return s.seedProviderSet(ctx, login, twitchID, setID, providers, globals)
+}
+
+func (s *Seeder) seedProviderSet(ctx context.Context, login, twitchID, setID string, seedProviders []Provider, globals *GlobalCatalog) ([]ProviderResult, error) {
 	results := make([]ProviderResult, 0, len(seedProviders))
 	failed := 0
 	for _, provider := range seedProviders {

@@ -23,7 +23,7 @@ type fakeChannelSeeder struct {
 	calls []seedCall
 }
 
-func (f *fakeChannelSeeder) SeedChannelProvidersWithGlobals(_ context.Context, login, twitchID string, providers []seeder.Provider, globals *seeder.GlobalCatalog) ([]seeder.ProviderResult, error) {
+func (f *fakeChannelSeeder) PreloadChannelProviders(_ context.Context, login, twitchID string, providers []seeder.Provider, globals *seeder.GlobalCatalog) ([]seeder.ProviderResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, seedCall{login: login, twitchID: twitchID, providers: providers, globals: globals})

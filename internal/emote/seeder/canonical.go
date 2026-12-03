@@ -16,9 +16,8 @@ func CanonicalProviders() []Provider {
 }
 
 // CanonicalSetName is the name of a channel's one provider emote set. Every
-// seed (ensure, preload, manual) writes into this set and makes it the
-// channel's active set, so seeding some providers never drops the others from
-// the channel's dictionary.
+// explicit seed writes into this set. Roster preload uses it as the default
+// for channels without an active selection.
 //
 // It is the name a four-provider ensure has always used, so channels seeded
 // that way keep their set.
