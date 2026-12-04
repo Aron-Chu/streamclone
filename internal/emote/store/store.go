@@ -354,6 +354,20 @@ func (s *Store) UpsertChannel(ctx context.Context, twitchID, login, displayName 
 	return err
 }
 
+// SetPreloadDefault keeps the active set and display name on a roster revisit.
+// PostgreSQL serializes this decision with a concurrent selection on the row.
+func (s *Store) SetPreloadDefault(ctx context.Context, twitchID, login, setID string) (bool, error) {
+	var active bool
+	err := s.db.QueryRow(ctx, `
+		INSERT INTO channels (twitch_id, login, display_name, active_emote_set_id)
+		VALUES ($1, $2, $2, $3::uuid)
+		ON CONFLICT (twitch_id) DO UPDATE SET login=EXCLUDED.login,
+			active_emote_set_id=COALESCE(channels.active_emote_set_id, EXCLUDED.active_emote_set_id),
+			updated_at=now()
+		RETURNING active_emote_set_id=$3::uuid`, twitchID, login, setID).Scan(&active)
+	return active, err
+}
+
 func (s *Store) SetActiveEmoteSet(ctx context.Context, twitchID, setID string) error {
 	_, err := s.db.Exec(ctx, `
 		UPDATE channels SET active_emote_set_id=$1::uuid, updated_at=now() WHERE twitch_id=$2`,
@@ -520,6 +534,10 @@ func (s *Store) GetChannelSevenTVProviderSetID(ctx context.Context, login string
 	return setID, setID != "", nil
 }
 
+// GetChannelEmotes returns the emotes of the channel's active set plus every
+// global emote, one per name: when names collide, the channel's own emote
+// beats a global one, then custom, 7TV, BTTV, FFZ and Twitch win in that
+// order (see channelEmoteBeats).
 func (s *Store) GetChannelEmotes(ctx context.Context, login string) ([]ChannelEmote, error) {
 	rows, err := s.db.Query(ctx, `
 		WITH ranked AS (
@@ -568,7 +586,10 @@ func (s *Store) GetChannelEmotes(ctx context.Context, login string) ([]ChannelEm
 		}
 		result = append(result, ce)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return resolveChannelEmotes(result), nil
 }
 
 func (s *Store) GetChannelEmoteSummary(ctx context.Context, login string) (ready, pending int, channelKnown bool, err error) {
