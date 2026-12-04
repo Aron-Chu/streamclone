@@ -114,7 +114,7 @@ export default defineConfig({
           if (id.includes('/components/Channel.tsx') || id.includes('/components/channel/')) return 'channel'
           if (!id.includes('node_modules')) return undefined
           if (id.includes('/react/') || id.includes('/react-dom/')) return 'react'
-          if (id.includes('/react-router-dom/') || id.includes('/@tanstack/react-query/')) return 'app-core'
+          if (id.includes('/react-router-dom/') || id.includes('/react-router/') || id.includes('/@tanstack/react-query/')) return 'app-core'
           if (id.includes('/zustand/') || id.includes('/@tanstack/react-virtual/')) return 'chat'
           if (id.includes('/hls.js/')) return 'hls'
           return undefined
