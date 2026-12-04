@@ -47,7 +47,10 @@ Moderate findings remain reported under the existing high severity threshold.
 The only full-audit disposition is
 [GHSA-vfj7-8cjw-p6xm](https://github.com/advisories/GHSA-vfj7-8cjw-p6xm), a
 stack-exhaustion vulnerability in `braces` through deeply nested patterns. As of
-2026-10-02 its advisory lists no patched version. The exact reviewed development
+2026-10-02 its advisory lists no patched version. GitHub withdrew the advisory on
+2026-10-23 and `npm audit` no longer reports it (checked 2026-12-04). The
+disposition below is unchanged and only applies if the same advisory is reported
+again; a report without it needs no disposition. The exact reviewed development
 chain is `braces@3.0.3`, `chokidar@3.6.0`, `micromatch@4.0.8`,
 `fast-glob@3.3.3`, and `tailwindcss@3.4.19`. Every installed node must be marked
 development-only in this frontend's lock, with its complete reviewed regular
@@ -71,8 +74,13 @@ a separately tested Tailwind migration when available.
 
 This gate adapts the braces-only logic reviewed in streamclone-pulse PR #56 and
 published at commit `1784c73ad285da1900ae0a8c56600b75a0f551a4`. It does not copy
-that repository's React Router dispositions. Existing moderate Router findings
-remain visible; they are not waived by the braces decision.
+that repository's React Router dispositions. No Router finding is dispositioned
+here: `react-router-dom` 7.18.7 clears the high advisory
+[GHSA-x8j4-g9rr-8j87](https://github.com/advisories/GHSA-x8j4-g9rr-8j87) and the
+three moderate Router advisories that npm reported against 6.30.6 (checked
+2026-12-04). Moderate findings that remain reported, currently the
+development-only `postcss-selector-parser`, stay visible; they are not waived by
+the braces decision.
 
 Operator secret files (webhooks, Azure connection strings) live outside the repo — see [`docs/operator-secrets.md`](operator-secrets.md). Initialize with `scripts/operator-secrets-init.ps1` or `scripts/operator-secrets-init.sh`.
 
